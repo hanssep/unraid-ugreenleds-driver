@@ -1,0 +1,100 @@
+name: Build kernel modules
+
+# Builds the led-ugreen module for Unraid releases that do not have one yet.
+# One GitHub release per kernel; the release tag is the kernel release (uname -r).
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      unraid_version:
+        description: "Only this Unraid version"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kernel-modules
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      releases: ${{ steps.find.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY: ${{ inputs.unraid_version }}
+        run: |
+          releases="$(bash source/discover-unraid.sh "$ONLY")"
+          echo "$releases" | jq .
+          echo "releases=$releases" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.releases != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      # one at a time, so two Unraid versions with the same kernel do not race for one release
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        unraid: ${{ fromJSON(needs.discover.outputs.releases) }}
+    name: Unraid ${{ matrix.unraid.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UNRAID_VERSION: ${{ matrix.unraid.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Get Unraid kernel sources
+        env:
+          URL: ${{ matrix.unraid.url }}
+          SHA256: ${{ matrix.unraid.sha256 }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq squashfs-tools > /dev/null
+          curl -sSfL -o unraid.zip "$URL"
+          echo "$SHA256  unraid.zip" | sha256sum -c -
+          unzip -q unraid.zip bzmodules && rm unraid.zip
+          unsquashfs -q -d bzmodules-root bzmodules src && rm bzmodules
+          KSRC="$(ls -d bzmodules-root/src/linux-*-Unraid)"
+          echo "KSRC=$KSRC" >> "$GITHUB_ENV"
+          echo "KREL=$(basename "$KSRC" | sed 's/^linux-//')" >> "$GITHUB_ENV"
+
+      - name: Check for an existing release
+        id: existing
+        run: |
+          if gh release view "$KREL" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build module
+        if: steps.existing.outputs.exists != 'true'
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo gcc:15 bash -c '
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq bc bison flex libelf-dev libssl-dev kmod xz-utils > /dev/null
+            bash source/build-kmod.sh "$0" dist
+          ' "$KSRC"
+
+      - name: Publish release
+        if: steps.existing.outputs.exists != 'true'
+        run: |
+          gh release create "$KREL" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Kernel $KREL" \
+            --notes "Unraid ${UNRAID_VERSION}" \
+            --latest=false
+
+      - name: Add this Unraid version to the existing release
+        if: steps.existing.outputs.exists == 'true'
+        run: |
+          notes="$(gh release view "$KREL" --json body --jq .body | tr -d '\r')"
+          if ! grep -qx "Unraid ${UNRAID_VERSION}" <<< "$notes"; then
+            gh release edit "$KREL" --notes "$(printf '%s\nUnraid %s' "$notes" "$UNRAID_VERSION")"
+          fi
