@@ -6,6 +6,15 @@ This is a fork of [ich777/unraid-ugreenleds-driver](https://github.com/ich777/un
 
 **Install URL:** `https://raw.githubusercontent.com/hanssep/unraid-ugreenleds-driver/master/ugreenleds-driver.plg`
 
+## Kernel Modules
+
+The LED kernel module has to match the Unraid kernel. This repository builds it itself and publishes one [release](https://github.com/hanssep/unraid-ugreenleds-driver/releases) per kernel. The plugin downloads from there and nowhere else.
+
+- A daily GitHub workflow ([kernel-modules.yml](.github/workflows/kernel-modules.yml)) builds a module for each new stable Unraid release, **7.4.1 and newer**. Older releases are not built.
+- Driver source: [miskcoo/ugreen_leds_controller](https://github.com/miskcoo/ugreen_leds_controller) at the commit pinned in [build-kmod.sh](source/build-kmod.sh).
+- A module already on the flash drive keeps being used; it is only downloaded when there is none for the running kernel.
+- If there is no module for your kernel, the plugin says so in a notification, keeps your settings and leaves the LEDs unmanaged. Check that a release exists for your new kernel before you upgrade Unraid.
+
 ## What This Fork Adds
 
 The upstream plugin only shows a README on the Plugins tab — there is no way to change `settings.cfg` without editing it over SSH. This fork adds:

@@ -2,23 +2,30 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name        "ugreenleds-driver">
   <!ENTITY author      "hanssep">
-  <!ENTITY version     "2026.09.06">
+  <!ENTITY version     "2026.11.28">
   <!ENTITY package-version "2026.09.06">
   <!ENTITY md5         "375e1537b9a51d2f55b3d8094af2ab3c">
   <!ENTITY i2c-version "4.3">
   <!ENTITY i2c-md5     "779c835a2eb2e2ae65319f8de2d6a7d3">
-  <!ENTITY helper-commit "f0562fc1add4ed20c20451bf17f570502bc7ed00">
-  <!ENTITY helper-sha256 "e528862eb9499b952d44cdd9b3ee1a44f3c7803cc7ea979272a5bb18e365b043">
   <!ENTITY gitURL      "https://github.com/&author;/unraid-&name;/raw/master">
   <!ENTITY pluginURL   "&gitURL;/&name;.plg">
   <!ENTITY plugin      "/boot/config/plugins/&name;">
   <!ENTITY emhttp      "/usr/local/emhttp/plugins/&name;">
   <!ENTITY packages    "/boot/config/plugins/&name;/packages">
+  <!-- Kernel modules: releases of this repository, one per kernel, built by .github/workflows -->
+  <!ENTITY driver-repo "&author;/unraid-&name;">
 ]>
 
 <PLUGIN  name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0-beta.0.1" support="https://github.com/hanssep/unraid-ugreenleds-driver/issues">
 
 <CHANGES>
+
+###2026.11.28
+- Kernel modules now come from this repository, built automatically for Unraid 7.4.1 and newer
+- A failed driver download no longer deletes the plugin folder or your settings
+- Save a downloaded module only after its checksum matches
+- Show an Unraid notification when there is no module for the running kernel, and leave the LED service stopped
+- No longer install the Plugin Update Helper, which downloads only from the deprecated upstream repository
 
 ###2026.09.06
 - Pin the Plugin Update Helper to a reviewed commit and verify it with SHA-256
@@ -92,55 +99,68 @@ The plugin is based on: https://github.com/miskcoo/ugreen_dx4600_leds_controller
 <FILE Run="/bin/bash">
 <INLINE>
 
-download() {
-if wget -q -nc --show-progress --progress=bar:force:noscroll -O "&packages;/${KERNEL_V%%-*}/${LAT_PACKAGE}" "${DL_URL}/${LAT_PACKAGE}" ; then
-  wget -q -nc --show-progress --progress=bar:force:noscroll -O "&packages;/${KERNEL_V%%-*}/${LAT_PACKAGE}.md5" "${DL_URL}/${LAT_PACKAGE}.md5"
-  if [ "$(md5sum &packages;/${KERNEL_V%%-*}/${LAT_PACKAGE} | awk '{print $1}')" != "$(cat &packages;/${KERNEL_V%%-*}/${LAT_PACKAGE}.md5 | awk '{print $1}')" ]; then
-    echo
-    echo "-----ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR------"
-    echo "--------------------------------CHECKSUM ERROR!---------------------------------"
-    rm -rf &plugin; &emhttp;
-    exit 1
+# --- driver functions begin (tests/test_driver_install.sh runs this section)
+# Newest module package already on the flash drive for the running kernel
+local_driver() {
+  ls "${DRIVER_DIR}/${PACKAGE}"*.txz 2>/dev/null | sort -V | tail -1
+}
+
+# Download the module. It is moved into place only after its checksum matches.
+fetch_driver() {
+  local name tmp base
+  name="$(wget -qO- -T 15 "https://api.github.com/repos/${DRIVER_REPO}/releases/tags/${KERNEL_V}" | jq -r '.assets[]?.name' 2>/dev/null | grep "^${PACKAGE}.*\.txz$" | sort -V | tail -1)"
+  if [ -z "${name}" ]; then
+    echo "No module for kernel ${KERNEL_V} found in ${DRIVER_REPO}"
+    return 1
   fi
-  echo
-  echo "----------Successfully downloaded UGREEN LED Driver, please wait...!-----------"
-else
-  echo
-  echo "-----ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR-----"
-  echo "---------------------Can't download UGREEN LED Driver--------------------------"
-  rm -rf &plugin; &emhttp;
-  exit 1
-fi
+  base="https://github.com/${DRIVER_REPO}/releases/download/${KERNEL_V}"
+  tmp="$(mktemp -d)" || return 1
+  if wget -q -T 60 -O "${tmp}/${name}" "${base}/${name}" \
+     &amp;&amp; wget -q -T 60 -O "${tmp}/${name}.md5" "${base}/${name}.md5" \
+     &amp;&amp; [ "$(md5sum "${tmp}/${name}" | awk '{print $1}')" = "$(awk '{print $1}' "${tmp}/${name}.md5")" ]; then
+    mv "${tmp}/${name}" "${tmp}/${name}.md5" "${DRIVER_DIR}/"
+    rm -rf "${tmp}"
+    echo "Downloaded ${name}"
+    return 0
+  fi
+  echo "Download or checksum check failed for ${name}"
+  rm -rf "${tmp}"
+  return 1
 }
 
-check() {
-if ! ls -1 &packages;/${KERNEL_V%%-*}/ | grep -q "${PACKAGE}" ; then
-  LAT_PACKAGE="$(wget -qO- https://api.github.com/repos/ich777/unraid-ugreenleds-driver/releases/tags/${KERNEL_V} | jq -r '.assets[].name' | grep "${PACKAGE}" | grep -E -v '\.md5$' | sort -V | tail -1)"
-  echo
-  echo "----------------Downloading UGREEN LED Driver, please wait...!----------------"
-  echo "----------This could take some time, please don't close this window!----------"
-  download
-else
-  echo
-  echo "----------------------UGREEN LED Driver found locally!------------------------"
-fi
+# Make sure a module package for the running kernel is on the flash drive.
+# A failure must never remove the plugin, its settings or other kernels' modules.
+get_driver() {
+  local old
+  mkdir -p "${DRIVER_DIR}"
+  if [ -z "$(local_driver)" ]; then
+    echo "Downloading UGREEN LED Driver for kernel ${KERNEL_V}, please wait..."
+    fetch_driver
+  fi
+  [ -n "$(local_driver)" ] || return 1
+  for old in "${PACKAGES_DIR}"/*; do
+    [ "${old}" = "${DRIVER_DIR}" ] || rm -rf "${old}"
+  done
 }
 
-# Install package function
-install() {
-  /sbin/installpkg "&packages;/${KERNEL_V%%-*}/${PACKAGE}*.txz" >/dev/null
+# Install the module unless the system already has it. Fails when no module can be had.
+ensure_driver() {
+  modinfo led-ugreen >/dev/null 2>&amp;1 &amp;&amp; return 0
+  get_driver || return 1
+  /sbin/installpkg "$(local_driver)" >/dev/null
   /sbin/depmod -a
+  modinfo led-ugreen >/dev/null 2>&amp;1
 }
+# --- driver functions end
 
 # Define Variables
 KERNEL_V="$(uname -r)"
 PACKAGE="ugreen_leds"
-DL_URL="https://github.com/ich777/unraid-ugreenleds-driver/releases/download/$KERNEL_V"
+PACKAGES_DIR="&packages;"
+DRIVER_DIR="${PACKAGES_DIR}/${KERNEL_V%%-*}"
+DRIVER_REPO="&driver-repo;"
 
-# Create package directory for running Kernel
-if [ ! -d "&packages;/${KERNEL_V%%-*}" ]; then
-  mkdir -p "&packages;/${KERNEL_V%%-*}"
-fi
+mkdir -p "${DRIVER_DIR}"
 
 # Create settings file
 if [ ! -f "&plugin;/settings.cfg" ]; then
@@ -195,28 +215,22 @@ if ! grep -q "ARRAY_HEALTH_LED" "&plugin;/settings.cfg"; then
   echo 'UPS_ALERT_LED="true"' >> &plugin;/settings.cfg
 fi
 
-# Check for old packages
-rm -rf $(ls -d &packages;/* | grep -v "${KERNEL_V%%-*}")
-
-# Check if UGREEN LED Driver is already downloaded
-check
-
-# Check if UGREEN LED Driver module is already installed
-if ! modinfo led-ugreen -0 >/dev/null 2>&amp;1 ; then
-  install
-fi
-
-# Check if ugreen-leds script is already started
-if ! pgrep -f "/usr/bin/ugreen-leds" >/dev/null 2>&amp;1 ; then
-  # fork: clear stale lockfile (daemon died without running its EXIT trap)
+if ensure_driver; then
+  DRIVER_OK=1
+  # fork: stop a running daemon and clear a stale lockfile before starting it again
+  if pgrep -f "/usr/bin/ugreen-leds" >/dev/null 2>&amp;1 ; then
+    kill $(pgrep -f "/usr/bin/ugreen-leds") >/dev/null 2>&amp;1
+    sleep 1
+  fi
   rm -f /var/run/ugreen-leds.lock
   echo "/usr/bin/ugreen-leds" | at now -M
 else
-  kill $(pgrep -f "/usr/bin/ugreen-leds") >/dev/null 2>&amp;1
-  sleep 1
-  # fork: clear stale lockfile (daemon killed without running its EXIT trap)
-  rm -f /var/run/ugreen-leds.lock
-  echo "/usr/bin/ugreen-leds" | at now -M
+  DRIVER_OK=0
+  echo
+  echo "No UGREEN LED Driver is available for kernel ${KERNEL_V}."
+  echo "Your settings are kept. The LEDs are not managed until a driver can be downloaded."
+  /usr/local/emhttp/webGui/scripts/notify -e "UGREEN LED Driver" -s "No LED driver for kernel ${KERNEL_V}" \
+    -d "Settings are kept. Reboot or reinstall the plugin to try the download again." -i warning
 fi
 
 # fork: regenerate night mode cron on every install/boot
@@ -235,42 +249,15 @@ if [ ! -f "&emhttp;/images/&name;.png" ]; then
   cp &plugin;/&name;.png &emhttp;/images/
 fi
 
-# Download and verify the reviewed Plugin Update Helper.
-HELPER_URL="https://raw.githubusercontent.com/ich777/unraid-plugin_update_helper/&helper-commit;/plugin_update_helper"
-HELPER_SHA256="&helper-sha256;"
-HELPER_PATH="&plugin;/plugin_update_helper"
-HELPER_TEMP="${HELPER_PATH}.tmp"
-
-if [ ! -f "${HELPER_PATH}" ] || ! echo "${HELPER_SHA256}  ${HELPER_PATH}" | sha256sum -c - >/dev/null 2>&amp;1 ; then
-  rm -f "${HELPER_TEMP}"
-  if ! wget -q -T 5 -O "${HELPER_TEMP}" "${HELPER_URL}" ; then
-    echo "Failed to download the pinned Plugin Update Helper."
-    rm -f "${HELPER_TEMP}"
-    exit 1
-  fi
-  if ! echo "${HELPER_SHA256}  ${HELPER_TEMP}" | sha256sum -c - >/dev/null 2>&amp;1 ; then
-    echo "Plugin Update Helper checksum verification failed."
-    rm -f "${HELPER_TEMP}"
-    exit 1
-  fi
-  mv -f "${HELPER_TEMP}" "${HELPER_PATH}"
-fi
-
-# Install the pinned helper into the RAM filesystem.
-if [ ! -f /usr/bin/plugin_update_helper ] || ! echo "${HELPER_SHA256}  /usr/bin/plugin_update_helper" | sha256sum -c - >/dev/null 2>&amp;1 ; then
-  kill $(ps aux | grep -E "inotifywait -q /boot/changes.txt -e move_self,delete_self" | grep -v "grep -E inotifywait" | awk '{print $2}') 2>/dev/null
-  sleep 1
-  cp "${HELPER_PATH}" /usr/bin/plugin_update_helper
-  chmod +x /usr/bin/plugin_update_helper
-fi
-
-#Start Plugin Update Helper
-if [ -z "$(ps aux | grep -E "inotifywait -q /boot/changes.txt -e move_self,delete_self" | grep -v "grep -E inotifywait" | awk '{print $2}')" ]; then
-  echo "/usr/bin/plugin_update_helper" | at now &gt; /dev/null 2&gt;&amp;1
-fi
+# earlier versions cached the Plugin Update Helper here; it is no longer used
+rm -f "&plugin;/plugin_update_helper"
 
 echo
-echo "-----------------Installation of UGREEN LED Driver successful-----------------"
+if [ "${DRIVER_OK}" = "1" ]; then
+  echo "-----------------Installation of UGREEN LED Driver successful-----------------"
+else
+  echo "---------Plugin installed, but there is no LED driver for this kernel---------"
+fi
 echo
 
 </INLINE>
