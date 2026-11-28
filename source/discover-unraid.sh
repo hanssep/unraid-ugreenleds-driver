@@ -6,7 +6,8 @@
 # Needs: curl, jq, gh, and GITHUB_REPOSITORY=<owner>/<repo>.
 set -euo pipefail
 
-MIN_UNRAID="${MIN_UNRAID:-7.0.0}"
+# Older releases are not built.
+MIN_UNRAID="${MIN_UNRAID:-7.4.1}"
 ONLY="${1:-}"
 REPO="${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY}"
 
