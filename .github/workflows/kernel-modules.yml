@@ -24,6 +24,8 @@ jobs:
       releases: ${{ steps.find.outputs.releases }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,6 +51,8 @@ jobs:
       UNRAID_VERSION: ${{ matrix.unraid.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Get Unraid kernel sources
         env:
@@ -61,9 +65,15 @@ jobs:
           echo "$SHA256  unraid.zip" | sha256sum -c -
           unzip -q unraid.zip bzmodules && rm unraid.zip
           unsquashfs -q -d bzmodules-root bzmodules src && rm bzmodules
-          KSRC="$(ls -d bzmodules-root/src/linux-*-Unraid)"
-          echo "KSRC=$KSRC" >> "$GITHUB_ENV"
-          echo "KREL=$(basename "$KSRC" | sed 's/^linux-//')" >> "$GITHUB_ENV"
+          sources=(bzmodules-root/src/linux-*-Unraid)
+          # the name goes into GITHUB_ENV and the release tag, so accept only the expected form
+          pattern='^bzmodules-root/src/linux-([0-9]+\.[0-9]+(\.[0-9]+)?-Unraid)$'
+          if [ "${#sources[@]}" -ne 1 ] || [[ ! "${sources[0]}" =~ $pattern ]]; then
+            echo "Unexpected kernel source directory: ${sources[*]}" >&2
+            exit 1
+          fi
+          echo "KSRC=${sources[0]}" >> "$GITHUB_ENV"
+          echo "KREL=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
 
       - name: Check for an existing release
         id: existing
@@ -75,12 +85,18 @@ jobs:
       - name: Build module
         if: steps.existing.outputs.exists != 'true'
         run: |
-          docker run --rm -v "$PWD:/repo" -w /repo gcc:15 bash -c '
-            set -e
-            apt-get update -qq
-            apt-get install -y -qq bc bison flex libelf-dev libssl-dev kmod xz-utils > /dev/null
-            bash source/build-kmod.sh "$0" dist
-          ' "$KSRC"
+          mkdir dist
+          # the container sees only the build scripts, the kernel source and the output folder
+          docker run --rm \
+            -v "$PWD/source:/source:ro" \
+            -v "$PWD/$KSRC:/ksrc/linux-$KREL:ro" \
+            -v "$PWD/dist:/dist" \
+            gcc:15@sha256:169ad652c36ea40af75d6a66682f527dbf0ad02982295d0a8c76f2ee803efeae bash -c '
+              set -e
+              apt-get update -qq
+              apt-get install -y -qq bc bison flex libelf-dev libssl-dev kmod xz-utils > /dev/null
+              bash /source/build-kmod.sh "/ksrc/linux-$0" /dist
+            ' "$KREL"
 
       - name: Publish release
         if: steps.existing.outputs.exists != 'true'
